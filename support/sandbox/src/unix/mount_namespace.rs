@@ -9,20 +9,6 @@ use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
-/// Enter a new mount namespace via `unshare(CLONE_NEWNS)`.
-///
-/// After this call, the process has its own mount table that is a copy of
-/// the parent's. Changes to mounts (mount, unmount, `pivot_root`) only
-/// affect this namespace.
-///
-/// Requires `CAP_SYS_ADMIN`, which is available inside a user namespace.
-pub fn enter_mount_namespace() -> io::Result<()> {
-    // SAFETY: unshare(CLONE_NEWNS) only affects the calling thread and
-    // requires no pointer arguments.
-    unsafe { libc::unshare(libc::CLONE_NEWNS) }.syscall_result()?;
-    Ok(())
-}
-
 /// Detach the current mount namespace from its parent's propagation.
 ///
 /// Sets the root subtree's propagation type first to `MS_SLAVE` (always
@@ -31,8 +17,8 @@ pub fn enter_mount_namespace() -> io::Result<()> {
 /// don't propagate into the parent namespace.
 ///
 /// This is the standard first step after
-/// [`enter_mount_namespace`]. Bubblewrap, systemd's mount namespace
-/// setup, and every OCI runtime do the same.
+/// entering the mount namespace. Bubblewrap, systemd's mount namespace setup,
+/// and every OCI runtime do the same.
 pub fn make_root_private() -> io::Result<()> {
     set_root_propagation(libc::MS_REC | libc::MS_SLAVE)?;
     set_root_propagation(libc::MS_REC | libc::MS_PRIVATE)?;
@@ -199,7 +185,7 @@ mod tests {
     fn mount_operations_work_in_namespace() {
         let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
-            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .args(["--user", "--map-root-user", "--mount", "--pid", "--fork"])
             .arg(exe)
             .args([
                 "--exact",
@@ -224,7 +210,7 @@ mod tests {
         fs_err::create_dir_all(&mountpoint).expect("failed to create parent mountpoint");
         let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
-            .args(["--user", "--map-root-user"])
+            .args(["--user", "--map-root-user", "--mount"])
             .env("SANDBOX_MOUNT_TEST_PATH", &mountpoint)
             .arg(exe)
             .args([
@@ -255,7 +241,6 @@ mod tests {
             .map(PathBuf::from)
             .expect("missing mount test path");
 
-        enter_mount_namespace().expect("failed to enter mount namespace");
         make_root_private().expect("failed to make root private");
         mount_tmpfs(&mountpoint).expect("failed to mount tmpfs");
         fs_err::write(mountpoint.join("marker"), "isolated").expect("failed to write marker");
@@ -264,7 +249,6 @@ mod tests {
     #[test]
     #[ignore]
     fn helper_mount_operations() {
-        enter_mount_namespace().expect("failed to enter mount namespace");
         make_root_private().expect("failed to make root private");
 
         let base = PathBuf::from(format!("/tmp/sandbox-mount-{}", std::process::id()));

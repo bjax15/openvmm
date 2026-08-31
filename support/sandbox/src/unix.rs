@@ -23,7 +23,6 @@ pub mod hardening;
 pub mod mount_namespace;
 pub mod network_namespace;
 pub mod seccomp;
-pub mod user_namespace;
 
 /// Helper trait to convert a libc return value into an [`io::Result`].
 ///

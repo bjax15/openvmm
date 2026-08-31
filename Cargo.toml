@@ -51,6 +51,7 @@ members = [
   "petri/incubator",
   "petri/make_imc_hive",
   "petri/petri-tool",
+  "support/sandbox_test_launcher",
   "vm/devices/get/test_igvm_agent_rpc_server",
   "vm/devices/tpm/tpm_guest_tests",
   "vm/loader/igvmfilegen",
@@ -60,8 +61,6 @@ members = [
   "opentmk",
   # support crates consumed by closed-source only
   "support/debug_output_tracing",
-  # standalone support crates under development
-  "support/sandbox",
 ]
 exclude = [
   "xsync",
@@ -175,6 +174,7 @@ powershell_builder = { path = "support/powershell_builder" }
 resource_dll_parser = { path = "support/resource_dll_parser" }
 safe_intrinsics = { path = "support/safe_intrinsics" }
 safeatomic = { path = "support/safeatomic" }
+sandbox = { path = "support/sandbox" }
 serde_helpers = { path = "support/serde_helpers" }
 sev_guest_device = { path = "support/sev_guest_device" }
 sev_guest_device_tio = { path = "support/sev_guest_device/sev_guest_device_tio" }

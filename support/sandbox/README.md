@@ -59,12 +59,12 @@ list, and allows everything else. A worker's full set of *needed* syscalls can't
 be reliably enumerated, so the filter denies what a sandboxed worker never
 legitimately needs rather than trying to allowlist what it does.
 
-Every builder call only *tightens*: filesystem, network, and limit methods grant
-exactly what is listed and nothing more, and `syscalls` only *adds* denials on
-top of the baseline. A profile is only ever as permissive as its most permissive
-call, and there is no way to relax a denial. Every grant is *required* — if the
-platform cannot honor it, `apply` aborts rather than running with a weaker
-sandbox than the profile declares.
+Every builder call widens the default-deny profile only as requested:
+filesystem and network methods grant exactly what is listed, and `syscalls`
+installs the selected deny policy. Use `Network::Unrestricted` only for workers
+that intentionally retain the caller's network namespace. Every sandbox
+primitive selected by the profile is required — if the platform cannot honor
+it, `apply` aborts rather than running with weaker confinement.
 
 ## Preparing the spawn (control process)
 

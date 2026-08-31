@@ -58,7 +58,7 @@ impl Profile {
     /// The builder starts from a clone of this profile's grants, so the
     /// original is left intact and any number of variants can be derived from a
     /// single base. Because a [`Builder`] only ever widens, the accumulating
-    /// dimensions (filesystem, limits, capabilities) can only grow; the scalar
+    /// dimensions (filesystem and capabilities) can only grow; the scalar
     /// dimensions (`name`, `network`, `syscalls`) are replaced by a later call.
     ///
     /// Prefer exposing a reusable base as a `fn() -> Builder` — see
@@ -125,10 +125,9 @@ impl Builder {
     /// Grant network reachability up to `scope`.
     ///
     /// The default (from [`Profile::deny_all`]) is [`Network::None`] — an
-    /// empty network namespace with no peer. The widest a profile can grant
-    /// is [`Network::Loopback`]; real external connectivity is only ever
-    /// reached through explicitly passed handles (e.g. a tap fd), never an
-    /// ambient socket.
+    /// empty network namespace with no peer. [`Network::Loopback`] enables
+    /// loopback inside that namespace, while [`Network::Unrestricted`] keeps
+    /// the worker in the caller's network namespace.
     pub fn network(mut self, scope: Network) -> Self {
         self.inner.network = scope;
         self
@@ -154,12 +153,6 @@ impl Builder {
         self
     }
 
-    /// Set a resource limit. See [`Limit`] for the available dimensions.
-    pub fn limit(mut self, kind: Limit, value: u64) -> Self {
-        self.inner.limits.push(LimitGrant { kind, value });
-        self
-    }
-
     /// Finalize the policy.
     pub fn build(self) -> Profile {
         Profile { inner: self.inner }
@@ -170,8 +163,7 @@ impl Builder {
     }
 }
 
-/// Network reachability grant. Deliberately closed: a profile can grant at
-/// most loopback.
+/// Network reachability granted to the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     /// No network at all — an empty network namespace with no peer.
@@ -179,6 +171,8 @@ pub enum Network {
     /// Loopback only (`127.0.0.0/8`, `::1`) — a network namespace with the
     /// loopback interface brought up and nothing else.
     Loopback,
+    /// Preserve the caller's network namespace and ambient connectivity.
+    Unrestricted,
 }
 
 /// Syscall-filtering policy (Linux; opt-in per worker class).
@@ -203,24 +197,6 @@ pub enum Syscalls {
     /// just the built-in baseline. Unknown names are a hard error at apply
     /// time.
     Deny(&'static [&'static str]),
-}
-
-/// A resource-limit dimension. Values are applied via `setrlimit` on Linux
-/// and Job Object limits on Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Limit {
-    /// Maximum size of the process's virtual address space, in bytes
-    /// (`RLIMIT_AS`).
-    AddressSpace,
-    /// Maximum number of open file descriptors (`RLIMIT_NOFILE`).
-    FileDescriptors,
-    /// Maximum number of processes/threads (`RLIMIT_NPROC`).
-    Processes,
-    /// Maximum core-dump size, in bytes (`RLIMIT_CORE`). Set to `0` to
-    /// prevent guest memory from spilling to disk on a crash.
-    CoreDump,
-    /// Maximum amount of memory that may be locked into RAM (`RLIMIT_MEMLOCK`).
-    MemLock,
 }
 
 /// An opaque, named platform capability, constructed from crate-provided
@@ -262,10 +238,10 @@ pub(crate) enum CapabilityKind {
 /// A narrow, additive-only ratchet consumed by [`tighten`](crate::tighten).
 ///
 /// It can express only the primitives that are safe to stack onto an
-/// already-applied sandbox: additional syscall denials, a further-restricted
-/// path, and a lower resource limit. The one-shot,
-/// authority-consuming primitives — namespaces, credentials, mounts — are
-/// absent from this type, so a non-monotonic ratchet is *unrepresentable*.
+/// already-applied sandbox: additional syscall denials and a further-restricted
+/// path. The one-shot, authority-consuming primitives — namespaces,
+/// credentials, and mounts — are absent from this type, so a non-monotonic
+/// ratchet is *unrepresentable*.
 #[derive(Debug, Clone)]
 pub struct Restrictions {
     pub(crate) inner: RestrictionsInner,
@@ -305,12 +281,6 @@ impl RestrictionsBuilder {
         self
     }
 
-    /// Lower a resource limit already set by the profile; never raises it.
-    pub fn limit(mut self, kind: Limit, value: u64) -> Self {
-        self.inner.limits.push(LimitGrant { kind, value });
-        self
-    }
-
     /// Finalize the ratchet.
     pub fn build(self) -> Restrictions {
         Restrictions { inner: self.inner }
@@ -327,7 +297,6 @@ pub(crate) struct ProfileInner {
     pub(crate) fs: Vec<FsGrant>,
     pub(crate) network: Network,
     pub(crate) syscalls: Syscalls,
-    pub(crate) limits: Vec<LimitGrant>,
     pub(crate) capabilities: Vec<Capability>,
 }
 
@@ -338,7 +307,6 @@ impl Default for ProfileInner {
             fs: Vec::new(),
             network: Network::None,
             syscalls: Syscalls::Unfiltered,
-            limits: Vec::new(),
             capabilities: Vec::new(),
         }
     }
@@ -350,17 +318,10 @@ pub(crate) struct FsGrant {
     pub(crate) access: Access,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LimitGrant {
-    pub(crate) kind: Limit,
-    pub(crate) value: u64,
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RestrictionsInner {
     pub(crate) syscalls: Option<&'static [&'static str]>,
     pub(crate) revoke_paths: Vec<PathBuf>,
-    pub(crate) limits: Vec<LimitGrant>,
 }
 
 /// Access mode for a filesystem grant. Internal — the public builder exposes
@@ -397,6 +358,9 @@ mod tests {
     fn network_grant_is_stored() {
         let profile = Profile::deny_all().network(Network::Loopback).build();
         assert_eq!(profile.inner.network, Network::Loopback);
+
+        let profile = Profile::deny_all().network(Network::Unrestricted).build();
+        assert_eq!(profile.inner.network, Network::Unrestricted);
     }
 
     #[test]

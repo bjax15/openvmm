@@ -168,7 +168,10 @@ pub fn prepare(
 
 #[cfg(target_os = "linux")]
 fn linux_clone_flags(profile: &Profile) -> u64 {
-    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET;
+    let mut flags = libc::CLONE_NEWUSER;
+    if profile.inner.network != crate::Network::Unrestricted {
+        flags |= libc::CLONE_NEWNET;
+    }
     if !profile.inner.fs.is_empty() {
         flags |= libc::CLONE_NEWNS;
     }
@@ -187,9 +190,8 @@ fn windows_preparation(profile: &Profile, identity: &Identity) -> WindowsPrepara
         .map(|c| c.moniker())
         .collect();
 
-    // Neither Network::None nor Network::Loopback contributes an ambient
-    // network capability SID: real network is reached only through passed
-    // handles, so the network scope adds nothing to the LPAC capability set.
+    // Network policy is not yet reflected into LPAC capability SIDs. The
+    // Windows worker-side implementation remains unsupported.
 
     WindowsPreparation {
         app_container: identity.app_container.clone(),
@@ -245,6 +247,30 @@ mod tests {
         assert_eq!(
             linux_clone_flags(&profile),
             (libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) as u64
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrestricted_network_omits_network_namespace() {
+        let profile = Profile::deny_all()
+            .network(crate::Network::Unrestricted)
+            .build();
+
+        assert_eq!(linux_clone_flags(&profile), libc::CLONE_NEWUSER as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrestricted_network_keeps_filesystem_namespace() {
+        let profile = Profile::deny_all()
+            .network(crate::Network::Unrestricted)
+            .read("/usr/lib")
+            .build();
+
+        assert_eq!(
+            linux_clone_flags(&profile),
+            (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64
         );
     }
 

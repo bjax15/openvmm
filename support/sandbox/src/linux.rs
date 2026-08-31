@@ -4,9 +4,9 @@
 //! The Linux backend for [`apply`](crate::apply) and [`tighten`](crate::tighten).
 //!
 //! On Linux the worker starts inside the user, mount, and network namespaces
-//! requested by [`prepare`](crate::prepare), then configures those namespaces
-//! here: a `pivot_root` onto a purpose-built root, capability drop and
-//! securebits lock, resource limits and process-hardening `prctl`s,
+//! requested by [`prepare`](crate::prepare), then configures the namespaces
+//! selected by the profile here: a `pivot_root` onto a purpose-built root,
+//! capability drop and securebits lock, process-hardening `prctl`s`,
 //! `no_new_privs`, and an optional seccomp filter. The composition order is
 //! load-bearing and mirrors the order validated against Bubblewrap, `runc`,
 //! systemd, Firejail, and the Chromium sandbox.
@@ -16,8 +16,8 @@
 //! Every primitive this backend applies is *required*: if it fails, the worker
 //! aborts via [`Error`] rather than run with a weaker sandbox than its profile
 //! declares (fail-closed). Namespaces, the `pivot_root` scaffold, capability
-//! drop, securebits, filesystem grants, resource limits, `PR_SET_DUMPABLE`,
-//! `PR_SET_PDEATHSIG`, and `no_new_privs` all abort on failure.
+//! drop, securebits, filesystem grants, `PR_SET_DUMPABLE`, `PR_SET_PDEATHSIG`,
+//! and `no_new_privs` all abort on failure.
 //!
 //! The two deliberate exceptions are *supplementary* layers whose failure
 //! policy differs. **Landlock** (an FS-isolation supplement to the mount
@@ -30,14 +30,11 @@
 use crate::Error;
 use crate::profile::Access;
 use crate::profile::FsGrant;
-use crate::profile::Limit;
-use crate::profile::LimitGrant;
 use crate::profile::Network;
 use crate::profile::Profile;
 use crate::profile::Restrictions;
 use crate::profile::Syscalls;
 use crate::unix::hardening;
-use crate::unix::hardening::RlimitResource;
 use crate::unix::mount_namespace;
 use crate::unix::network_namespace;
 use crate::unix::seccomp;
@@ -64,8 +61,8 @@ pub fn apply(profile: &Profile) -> Result<(), Error> {
         mount_namespace::make_root_private().map_err(required("mount_namespace"))?;
     }
 
-    // Step 2 — configure the network namespace created with the child before
-    // filesystem setup, so any FS step that could reach the network is already
+    // Step 2 — configure an isolated network namespace, when requested, before
+    // filesystem setup so any FS step that could reach the network is already
     // contained.
     apply_network(p.network)?;
 
@@ -83,18 +80,16 @@ pub fn apply(profile: &Profile) -> Result<(), Error> {
     // Step 5 — drop every capability. Required: this is the deny-all base.
     drop_all_capabilities()?;
 
-    // Step 6 — resource limits and process hardening. All required (design §9).
-    apply_limits(&p.limits)?;
     hardening::set_dumpable_off().map_err(required("dumpable"))?;
     // PR_SET_PDEATHSIG must come after any credential change (none here, but the
     // ordering is preserved so identity work added later stays correct).
     hardening::set_pdeathsig_kill().map_err(required("pdeathsig"))?;
 
-    // Step 7 — no_new_privs. Required, and a prerequisite for unprivileged
+    // Step 6 — no_new_privs. Required, and a prerequisite for unprivileged
     // seccomp below.
     hardening::set_no_new_privs().map_err(required("no_new_privs"))?;
 
-    // Step 8 — seccomp, *opt-in* per worker class (design D13). The deny-all
+    // Step 7 — seccomp, *opt-in* per worker class (design D13). The deny-all
     // default (`Syscalls::Unfiltered`) installs no filter; an explicit
     // `Syscalls::Deny` installs the dangerous-syscall baseline plus any extras.
     if let Syscalls::Deny(names) = &p.syscalls {
@@ -119,9 +114,6 @@ pub fn tighten(restrictions: &Restrictions) -> Result<(), Error> {
         ));
     }
 
-    // Lower resource limits first — cheap and independent.
-    apply_limits(&r.limits)?;
-
     // Stack an additional syscall denylist. Filters compose; the kernel takes
     // the most restrictive verdict across every installed filter.
     if let Some(names) = r.syscalls {
@@ -135,25 +127,10 @@ pub fn tighten(restrictions: &Restrictions) -> Result<(), Error> {
 /// aborts.
 fn apply_network(scope: Network) -> Result<(), Error> {
     match scope {
-        Network::None => Ok(()),
+        Network::None | Network::Unrestricted => Ok(()),
         Network::Loopback => network_namespace::bring_up_loopback(),
     }
     .map_err(required("network_namespace"))
-}
-
-fn apply_limits(limits: &[LimitGrant]) -> Result<(), Error> {
-    for limit in limits {
-        let resource = match limit.kind {
-            Limit::AddressSpace => RlimitResource::AddressSpace,
-            Limit::FileDescriptors => RlimitResource::FileDescriptors,
-            Limit::Processes => RlimitResource::Processes,
-            Limit::CoreDump => RlimitResource::CoreDump,
-            Limit::MemLock => RlimitResource::MemLock,
-        };
-        hardening::set_resource_limit(resource, limit.value)
-            .map_err(required("resource_limits"))?;
-    }
-    Ok(())
 }
 
 /// Real filesystem setup: tmpfs staging root, per-grant bind mounts,

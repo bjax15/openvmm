@@ -701,8 +701,6 @@ impl Builder {
     pub fn syscalls(self, policy: Syscalls) -> Self;
     // ---- named platform capability (e.g. a Windows LPAC capability) ----
     pub fn capability(self, cap: Capability) -> Self;
-    // ---- resource limits ----
-    pub fn limit(self, kind: Limit, value: u64) -> Self;
     // ---- failure policy for the most recent grant (D14) ----
     /// Mark the preceding grant opportunistic: log-and-degrade rather
     /// than abort if the platform cannot honor it. Grants are
@@ -715,9 +713,8 @@ impl Builder {
 /// Generic, crate-owned intent enums — NOT third-party types. No
 /// `landlock::`, `seccompiler::`, `caps::`, or `windows_sys::` type
 /// ever crosses this surface (R-S11).
-pub enum Network { None, Loopback }
+pub enum Network { None, Loopback, Unrestricted }
 pub enum Syscalls { Unfiltered, Allow(&'static [&'static str]) }
-pub enum Limit { AddressSpace, FileDescriptors, Processes, CoreDump, MemLock }
 /// An opaque, named platform capability, constructed from
 /// crate-provided constants (`Capability::LPAC_COM`, …). The consumer
 /// never sees the underlying SID or grant.
@@ -726,9 +723,9 @@ pub struct Capability(/* opaque */);
 /// A narrow, additive-only ratchet for `tighten` — deliberately *not*
 /// a `Profile`. It can express only the primitives that are safe to
 /// stack onto an already-applied sandbox: a strictly smaller syscall
-/// allowlist, a further-restricted Landlock ruleset, a lower resource
-/// limit (Linux → an additional seccomp filter / tighter Landlock;
-/// Windows → a nested Job Object). The one-shot, authority-consuming
+/// allowlist and a further-restricted Landlock ruleset (Linux → an
+/// additional seccomp filter / tighter Landlock). The one-shot,
+/// authority-consuming
 /// primitives — namespaces, credentials, mounts / `pivot_root`,
 /// capability grants — are simply absent from this type, so a
 /// non-monotonic ratchet is *unrepresentable* rather than a runtime
@@ -756,9 +753,6 @@ impl RestrictionsBuilder {
     /// a path already permitted by the applied profile; it can never
     /// add access.
     pub fn revoke_path(self, path: impl AsRef<Path>) -> Self;
-    /// Lower a resource limit already set by the profile; never raises it.
-    pub fn limit(self, kind: Limit, value: u64) -> Self;
-
     pub fn build(self) -> Restrictions;
 }
 
@@ -1118,7 +1112,6 @@ alternative so it does not get relitigated.
 | `keyctl(KEYCTL_JOIN_SESSION_KEYRING, NULL)` | Detaches the inherited session keyring (Kerberos tickets, MSI tokens, NFS auth). **Opportunistic** — blocked by Docker's default seccomp, which is acceptable since container keyrings are typically empty | `apply` |
 | `prctl(PR_SET_DUMPABLE, 0)` | Blocks same-UID `ptrace` at Yama level 0 and locks `/proc/PID/` ownership to root. Component of R-S6. **Must run after the credential drop** (C8) | `apply` |
 | `prctl(PR_SET_PDEATHSIG, SIGKILL)` | Worker dies with its control process. **Set in `apply`, after the credential drop clears it** (C9) | `apply` |
-| `setrlimit`: `RLIMIT_CORE=0`, tight `RLIMIT_NOFILE`, bounded `RLIMIT_AS`, `RLIMIT_MEMLOCK` per io_uring need | `RLIMIT_CORE=0` prevents a core dump from spilling guest memory to disk | `apply` |
 | `IORING_REGISTER_RESTRICTIONS` on every ring, for workers that use io_uring; seccomp denial of `io_uring_setup`/`_register`/`_enter` for workers that do not | seccomp cannot see SQE opcodes, so there is no middle ground | `apply` / worker |
 | Yama `ptrace_scope` | Operator-deployed; documented in `Guide/`, not authored at runtime | — |
 
@@ -1335,11 +1328,11 @@ mount or network namespace either.
 namespace setup as **opportunistic**, so on such a system the worker
 still launches with: capability drop and locked securebits,
 `NO_NEW_PRIVS`, `close_range` and FD allowlisting, `PR_SET_DUMPABLE=0`,
-rlimits, Landlock as the FS boundary (ABI 1 — degraded, no `REFER` or
-`TRUNCATE`), and seccomp if the profile opts in. It loses mount-NS FS
-isolation and netns network isolation. The control process emits a
-structured `sandbox.degraded` event naming each primitive that was
-skipped (R-O2). The operator escape is an AppArmor profile addition or
+Landlock as the FS boundary (ABI 1 — degraded, no `REFER` or `TRUNCATE`),
+and seccomp if the profile opts in. It loses mount-NS FS isolation and
+netns network isolation. The control process emits a structured
+`sandbox.degraded` event naming each primitive that was skipped (R-O2).
+The operator escape is an AppArmor profile addition or
 `sysctl kernel.unprivileged_userns_clone=1`, documented in `Guide/`.
 
 The **OpenHCL profile classifies all of these as required**, because
@@ -1639,6 +1632,7 @@ the equivalent table in `Sandbox_architecture.md`.
 | `Filesystem::LandlockSupplement` | ABI probe → ruleset → `landlock_restrict_self`. **Before seccomp** (C7) | **`apply`** | N/A | — |
 | `NetworkAccess::None` | Empty netns + optional seccomp `EAFNOSUPPORT` on `socket()` | **`apply`** | **Omit** `internetClient`, `internetClientServer`, `privateNetworkClientServer` capability SIDs | **`prepare`** |
 | `NetworkAccess::LoopbackOnly` | Netns + bring `lo` up + seccomp allowlist for loopback binds | **`apply`** | No network capability SIDs; Job Object network rate control | `prepare` + `apply` |
+| `NetworkAccess::Unrestricted` | Preserve the caller's network namespace | **`prepare`** | Not yet implemented | — |
 | `Handles::AllowlistOnly` | Parent `FD_CLOEXEC` sweep (`prepare`) + `close_range(max+1, MAX, 0)` (`apply`) | `prepare` + **`apply`** | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (mandatory) + parent `HANDLE_FLAG_INHERIT` sweep | **`prepare`** |
 | `Privileges::DropAll` | clear ambient → `capset` zero → `PR_CAPBSET_DROP` all → locked securebits | **`apply`** | `AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED)` | **`apply`** |
 | `Credentials::Uid(uid)/Gid(gid)` | uid_map/gid_map then `setgroups([])`→`setgid`→`setuid` | **`apply`** | AppContainer SID *is* the identity; `AdjustTokenGroups(SE_GROUP_USE_FOR_DENY_ONLY)` for residual groups | `prepare` + `apply` |
@@ -1651,7 +1645,6 @@ the equivalent table in `Sandbox_architecture.md`.
 | `IntegrityLevel::Low` | N/A | — | `SetTokenInformation(TokenIntegrityLevel, ...)` | **`apply`** |
 | `Debuggability::Deny` | `prctl(PR_SET_DUMPABLE, 0)` **after `setuid`** (C8) + `/proc` `hidepid=2,subset=pid` + seccomp `ptrace` deny | **`apply`** | Restrictive DACL on the process and token objects | **`apply`** |
 | `ParentDeath::Kill` | `prctl(PR_SET_PDEATHSIG, SIGKILL)` **after `setuid`** (C9) | **`apply`** | Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` | `prepare` or `apply` |
-| `ResourceLimits(..)` | `setrlimit` bundle incl. `RLIMIT_CORE = 0` | **`apply`** | Job Object memory / CPU / process limits | `prepare` or `apply` |
 | `SyscallFilter(name)` | `seccomp(SET_MODE_FILTER, ...)` — **last** in `apply` (C7) | **`apply`** | Win32k lockdown covers the analogous surface | — |
 | `LpacCapability(name)` | N/A | — | Add the named capability SID — only when the worker genuinely needs the API surface | **`prepare`** |
 | `IoUring::Restricted` | `IORING_REGISTER_RESTRICTIONS` per ring; or seccomp-deny `io_uring_*` entirely if unused | `apply` / worker | N/A | — |

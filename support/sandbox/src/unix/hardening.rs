@@ -22,40 +22,6 @@ const SECBIT_NO_SETUID_FIXUP_LOCKED: libc::c_ulong = 1 << 3;
 const SECBIT_NO_CAP_AMBIENT_RAISE: libc::c_ulong = 1 << 6;
 const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: libc::c_ulong = 1 << 7;
 
-/// A Linux resource-limit selector.
-#[derive(Debug, Clone, Copy)]
-pub enum RlimitResource {
-    /// Process virtual address space.
-    AddressSpace,
-    /// Open file descriptors.
-    FileDescriptors,
-    /// Processes and threads owned by the user.
-    Processes,
-    /// Core-dump size.
-    CoreDump,
-    /// Memory locked into RAM.
-    MemLock,
-}
-
-/// Set both the soft and hard value for a process resource limit.
-pub fn set_resource_limit(resource: RlimitResource, value: u64) -> io::Result<()> {
-    let resource = match resource {
-        RlimitResource::AddressSpace => libc::RLIMIT_AS,
-        RlimitResource::FileDescriptors => libc::RLIMIT_NOFILE,
-        RlimitResource::Processes => libc::RLIMIT_NPROC,
-        RlimitResource::CoreDump => libc::RLIMIT_CORE,
-        RlimitResource::MemLock => libc::RLIMIT_MEMLOCK,
-    };
-    let limit = libc::rlimit {
-        rlim_cur: value,
-        rlim_max: value,
-    };
-    // SAFETY: resource is a valid RLIMIT_* selector and limit points to a
-    // fully initialized rlimit value.
-    unsafe { libc::setrlimit(resource, &limit) }.syscall_result()?;
-    Ok(())
-}
-
 /// Clear the "dumpable" flag (`PR_SET_DUMPABLE = 0`).
 ///
 /// A non-dumpable process produces no core dump (so guest memory cannot spill

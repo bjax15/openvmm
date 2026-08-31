@@ -67,7 +67,6 @@ pub use prepare::WindowsPreparation;
 pub use prepare::prepare;
 pub use profile::Builder;
 pub use profile::Capability;
-pub use profile::Limit;
 pub use profile::Network;
 pub use profile::Profile;
 pub use profile::Restrictions;

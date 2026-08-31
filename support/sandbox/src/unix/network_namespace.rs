@@ -6,22 +6,6 @@
 use crate::unix::SyscallResult;
 use std::io;
 
-/// Enter a new network namespace via `unshare(CLONE_NEWNET)`.
-///
-/// After this call, the process has an isolated network stack with only a
-/// loopback interface (which starts in the DOWN state). There are no routes,
-/// no external interfaces, and no ability to communicate with the host
-/// network unless explicitly configured (e.g., veth pairs).
-///
-/// Requires either `CAP_SYS_ADMIN` or being in a user namespace where the
-/// process has that capability (which we achieve via `unshare(CLONE_NEWUSER)`).
-pub fn enter_network_namespace() -> io::Result<()> {
-    // SAFETY: unshare(CLONE_NEWNET) only affects the calling thread and
-    // requires no pointer arguments.
-    unsafe { libc::unshare(libc::CLONE_NEWNET) }.syscall_result()?;
-    Ok(())
-}
-
 /// Bring the loopback interface (`lo`) up in the current network
 /// namespace.
 ///
@@ -84,7 +68,7 @@ mod tests {
     fn network_operations_work_in_namespace() {
         let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
-            .args(["--user", "--map-root-user"])
+            .args(["--user", "--map-root-user", "--net"])
             .arg(exe)
             .args([
                 "--exact",
@@ -106,8 +90,6 @@ mod tests {
     #[test]
     #[ignore]
     fn helper_network_operations() {
-        enter_network_namespace().expect("failed to enter network namespace");
-
         let interfaces = interface_names();
         assert_eq!(interfaces, ["lo"]);
 

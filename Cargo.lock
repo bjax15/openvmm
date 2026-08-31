@@ -7252,6 +7252,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox_test_launcher"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "sandbox",
+]
+
+[[package]]
 name = "save_restore_derive"
 version = "0.0.0"
 dependencies = [
