@@ -5,8 +5,6 @@
 
 use crate::unix::SyscallResult;
 use std::io;
-#[cfg(test)]
-use std::path::PathBuf;
 
 /// Enter a new user namespace via `unshare(CLONE_NEWUSER)`.
 ///
@@ -71,68 +69,87 @@ pub fn enter_user_namespace_with_self_mapping() -> io::Result<()> {
     Ok(())
 }
 
-/// Check whether the current process is in a non-initial user namespace.
-///
-/// Compares the namespace link at `/proc/self/ns/user` to `/proc/1/ns/user`,
-/// falling back to inspecting `/proc/self/uid_map` when the pid-1 comparison
-/// isn't usable (e.g., we are pid 1 in a pid namespace, or we lack permission
-/// to read pid 1's namespace).
-#[cfg(test)]
-pub fn in_user_namespace() -> io::Result<bool> {
-    let self_ns: PathBuf = fs_err::read_link("/proc/self/ns/user")?;
-
-    // If we are PID 1 (inside a PID namespace), /proc/1/ns/user refers to
-    // ourselves, making the comparison useless. Use the uid_map fallback
-    // directly in that case.
-    // SAFETY: getpid() is an always-safe read-only query.
-    let is_pid_1 = unsafe { libc::getpid() } == 1;
-
-    if !is_pid_1 {
-        if let Ok(init_ns) = fs_err::read_link("/proc/1/ns/user") {
-            return Ok(self_ns != init_ns);
-        }
-    }
-
-    // If uid_map shows "0 0 4294967295" (full identity mapping), we're
-    // likely in the init namespace. Any other mapping means we're nested.
-    let uid_map = fs_err::read_to_string("/proc/self/uid_map")?;
-    let in_init = uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"];
-    Ok(!in_init)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
+    use std::process::Stdio;
     use test_with_tracing::test;
 
     #[test]
-    fn not_in_user_namespace_by_default() {
-        let in_ns = in_user_namespace().expect("failed to check user namespace");
+    fn user_namespace_code_runs_in_subprocess() {
+        let (mut parent_stream, child_stream) =
+            UnixStream::pair().expect("failed to create mapping socket");
+        let child_fd = child_stream.as_raw_fd();
+        // SAFETY: getuid()/getgid() are always-safe read-only queries.
+        let outer_uid = unsafe { libc::getuid() };
+        // SAFETY: See above.
+        let outer_gid = unsafe { libc::getgid() };
+
+        let mapper = std::thread::spawn(move || -> io::Result<()> {
+            let mut pid = [0; size_of::<u32>()];
+            parent_stream.read_exact(&mut pid)?;
+            let pid = u32::from_ne_bytes(pid);
+            let result =
+                write_uid_map(pid, 0, outer_uid).and_then(|()| write_gid_map(pid, 0, outer_gid));
+            parent_stream.write_all(&[0])?;
+            result
+        });
+
+        let exe = std::env::current_exe().expect("failed to get test executable path");
+        let mut command = Command::new(exe);
+        command.args([
+            "--exact",
+            "unix::user_namespace::tests::helper_verify_user_namespace",
+            "--ignored",
+            "--nocapture",
+        ]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // SAFETY: The closure calls only unshare(2), getpid(2), read(2), and
+        // write(2), all of which are async-signal-safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                enter_user_namespace()?;
+
+                let pid = libc::getpid().to_ne_bytes();
+                if libc::write(child_fd, pid.as_ptr().cast(), pid.len()) != pid.len() as isize {
+                    return Err(io::Error::last_os_error());
+                }
+
+                let mut ack = 0_u8;
+                if libc::read(child_fd, (&mut ack as *mut u8).cast(), 1) != 1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn();
+        drop(child_stream);
+        let mapping_result = mapper.join().expect("uid/gid mapper panicked");
+        let output = child
+            .expect("failed to spawn user namespace helper")
+            .wait_with_output()
+            .expect("failed to wait for user namespace helper");
+        mapping_result.expect("failed to write uid/gid maps");
+
         assert!(
-            !in_ns,
-            "test runner unexpectedly in a non-init user namespace"
+            output.status.success(),
+            "user namespace helper failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 
     #[test]
-    fn enter_user_namespace_via_unshare_command() {
-        // Use the `unshare` command since it forks a single-threaded child
-        // (the Rust test harness is multi-threaded, which breaks
-        // CLONE_NEWUSER).
-        let output = Command::new("unshare")
-            .args(["--user", "--map-root-user", "cat", "/proc/self/uid_map"])
-            .output()
-            .expect("failed to run unshare command");
-
-        assert!(
-            output.status.success(),
-            "unshare failed:\nstderr: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-
-        let uid_map = String::from_utf8_lossy(&output.stdout);
-        let fields: Vec<&str> = uid_map.split_whitespace().collect();
+    #[ignore]
+    fn helper_verify_user_namespace() {
+        let uid_map = fs_err::read_to_string("/proc/self/uid_map").expect("failed to read uid map");
+        let fields = uid_map.split_whitespace().collect::<Vec<_>>();
         assert_eq!(fields[0], "0", "inner uid should be 0");
         assert_eq!(fields[2], "1", "mapping length should be 1");
     }

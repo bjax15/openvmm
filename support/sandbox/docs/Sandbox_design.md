@@ -89,13 +89,112 @@ Carried forward from TSD §Non-goals, plus additions:
 | Term | Meaning |
 |---|---|
 | **Control process** | The long-lived, multi-threaded process that spawns and supervises workers: `openvmm_entry` (OpenVMM host) or `underhill_core` (OpenHCL). Holds the ambient authority the workers must not inherit. |
-| **Worker** | A short-lived, sandboxed child process that performs one role (a device emulator, the diagnostics server, a VM tombstone holder). The thing being confined. |
+| **Mesh host** | A child OS process created by `mesh_process` and joined to the control process's Mesh node. It runs a `WorkerHostRunner` and may host one or more registered workers. |
+| **Worker** | A self-contained lifecycle component launched by `mesh_worker` to perform one role (a device emulator, diagnostics server, or VM tombstone holder). In the sandboxed deployment, it runs inside a dedicated Mesh host process; the host runtime and worker are confined together. |
 | **Profile** | An opaque, immutable policy value, built from `Profile::deny_all()` in the crate that owns the worker and linked into whoever applies it. **Not** a wire type — policy is linked, not sent (C5). |
 | **Grant** | The small, dynamic, per-spawn envelope the control process hands the worker *before Mesh exists*: `wire_version`, an `Identity`, and the inherited-handle allowlist. Delivered via the `SANDBOX_GRANT` environment variable. |
 | **`prepare`** | Control-process setup done before the child exists, via `sandbox::prepare()`. On Linux: handle hygiene, grant serialization, identity. On Windows: additionally the entire LPAC construction, since there is no post-launch equivalent. |
 | **`apply`** | The worker confining itself, as the first statement of `main()`, via `sandbox::apply()`. On Linux: the *entire* sandbox. On Windows: the post-launch half. |
 | **`tighten`** | Optional progressive tightening, run by the worker after its own initialization completes, via an additive-only `Restrictions` spec. Runs `sandbox::tighten()`. |
 | **Intent** | A platform-neutral capability statement — e.g. `Network::None`, `Syscalls::Allow(...)` — expressed through the widening builder ([§6.1](#61-type-vocabulary)) and translated by each backend into platform primitives. Public. |
+
+### 1.4 Existing process model: Mesh hosts, workers, and services
+
+OpenVMM and OpenHCL use **Mesh** as their primary typed communication fabric.
+A `mesh::Sender<T>` / `mesh::Receiver<T>` pair has the same API whether both
+ends are in one process or on different nodes. When an endpoint moves to
+another process, Mesh serializes `MeshPayload` messages over the platform IPC
+transport and carries non-serializable resources in a sideband:
+
+- Linux uses Unix domain sockets and transfers FDs with `SCM_RIGHTS`.
+- Windows uses ALPC and transfers handles by duplication.
+- Channel endpoints are themselves transferable resources, so the topology can
+  change after launch without introducing a central message router.
+
+Two layers build the process and worker model:
+
+| Layer | Responsibility |
+|---|---|
+| **`mesh_process`** | Creates the parent Mesh node, spawns another instance of the current executable, gives it an IPC invitation, tracks the child, and reports node failure to connected channels. This creates a **Mesh host process**, not a particular worker. |
+| **`mesh_worker`** | Defines registered worker types and their lifecycle. A `WorkerHost` in the control process sends launch requests to a `WorkerHostRunner` in the selected host process. The runner resolves a `WorkerId`, constructs the worker from typed parameters, and runs it on a dedicated thread. |
+
+The control process launches a separate-process worker as follows:
+
+1. It creates the process-wide `mesh_process::Mesh`.
+2. It creates a `(WorkerHost, WorkerHostRunner)` channel pair. The
+   `WorkerHost` remains in the control process; the `WorkerHostRunner` is placed
+   in the new host's initial Mesh message.
+3. It calls `Mesh::launch_host(ProcessConfig, initial_message)`.
+   `mesh_process` creates an invitation and spawns the current executable. On
+   Linux, the invitation uses a pre-connected socket duplicated to FD 3 and
+   metadata in `MESH_WORKER_INVITATION`; on Windows it uses inherited ALPC
+   invitation state and an object-directory handle.
+4. Early in child startup, the executable recognizes the invitation and calls
+   `try_run_mesh_host()`. That joins the child node to the parent, receives the
+   initial message, and runs the supplied `WorkerHostRunner` against the
+   compile-time `RegisteredWorkers` catalog.
+5. The control process calls `WorkerHost::launch_worker(id, parameters)`.
+   Mesh sends the worker ID, lifecycle channels, and typed parameters to the
+   child. Parameters may contain additional channel endpoints and explicitly
+   selected FDs/HANDLEs.
+6. The runner starts the worker and returns lifecycle events through a
+   `WorkerHandle`. The control process retains that handle to inspect, stop,
+   join, or hot-restart the worker in another host process.
+
+```mermaid
+flowchart LR
+    subgraph CONTROL["Control process"]
+        MESH["mesh_process::Mesh"]
+        HOST["mesh_worker::WorkerHost"]
+        HANDLE["WorkerHandle<br/>stop · restart · inspect · events"]
+    end
+
+    subgraph CHILD["Mesh host child process"]
+        JOIN["try_run_mesh_host()<br/>accept invitation"]
+        RUNNER["WorkerHostRunner<br/>RegisteredWorkers"]
+        WORKER["Named Worker<br/>parameters + lifecycle channels"]
+        SERVICE["Worker-owned services<br/>typed Mesh request loops"]
+
+        JOIN --> RUNNER
+        RUNNER --> WORKER
+        WORKER --> SERVICE
+    end
+
+    MESH ==>|"spawn current executable<br/>invitation + initial message"| JOIN
+    HOST ==>|"launch_worker(id, parameters)"| RUNNER
+    WORKER ==>|"started / stopped / failed"| HANDLE
+    HANDLE -. "lifecycle RPC" .-> WORKER
+```
+
+A **service** is not a separate Mesh process abstraction. It is normally an
+async or synchronous request loop that owns a typed `Receiver` and may run
+inside a worker or another component. Moving the receiver in a
+`MeshPayload`—for example, as part of worker parameters—moves the service
+endpoint across the process boundary without changing the caller's channel
+API. A child host can therefore contain one or more workers, and each worker
+can expose multiple services.
+
+For sandboxing, every cross-process Mesh object is security-relevant:
+
+- The invitation FD/HANDLE is bootstrap authority and must be on the spawn
+  allowlist.
+- The initial message, worker parameters, channel endpoints, and sideband OS
+  resources are the only intended authority delivered to the child.
+- Possession of a channel endpoint determines which Mesh ports a process can
+  address, but Mesh does not make messages trustworthy. The control process
+  must validate all requests and responses received from a sandboxed worker.
+- On Linux, `sandbox::apply()` must complete before `try_run_mesh_host()`
+  decodes the invitation, starts Mesh infrastructure, receives the initial
+  message, or dispatches a worker. On Windows, LPAC is active at process
+  creation and the post-launch `apply()` remainder must complete before the
+  same Mesh join.
+
+The concrete OpenVMM wrapper follows this split in
+`openvmm_entry/src/meshworker.rs`: `VmmMesh::make_host()` first creates a Mesh
+host process, then callers use the returned `WorkerHost` to launch the VM,
+vTPM, VNC, debugger, or other registered worker. In single-process development
+mode, `make_host()` returns a local `WorkerHost` instead; worker-facing code and
+Mesh channel APIs remain unchanged.
 
 ---
 
@@ -351,11 +450,11 @@ graph TB
         PW["<b>Windows</b> — heavy (LPAC built here)<br/>AppContainer SID · capability SIDs<br/>STARTUPINFOEX: LPAC opt-out · HANDLE_LIST · mitigations<br/>serialize Grant → SANDBOX_GRANT env"]
     end
 
-    subgraph WORKER["Worker — untrusted, assumed compromised (one generic worker)"]
-        AP["<b>apply()</b> · FIRST STATEMENT of main()"]
+    subgraph CHILD["Child process — trusted bootstrap until confinement; untrusted role code afterward"]
+        AP["<b>apply()</b> · FIRST STATEMENT of main()<br/>trusted-computing-base phase until declared confinement is complete"]
         APL["<b>Linux</b> — the entire sandbox<br/>unshare(user/mnt/net/ipc/uts/cgroup)<br/>uid_map/gid_map · bind mounts · pivot_root<br/>close_range · caps=∅ + locked securebits<br/>setgid/setuid · NO_NEW_PRIVS<br/>Landlock · seccomp (init ∪ steady-state)"]
         APW["<b>Windows</b> — post-launch half only<br/>Job Object · post-launch mitigations<br/>privilege strip · deny-only groups · integrity level"]
-        SETUP["&lt;worker process setup&gt;<br/>attach Mesh · receive granted FDs + OsResources<br/>map guest memory · spawn worker threads"]
+        SETUP["SANDBOX BOUNDARY IS NOW ACTIVE<br/>&lt;worker process setup&gt;<br/>attach Mesh · receive granted FDs + OsResources<br/>map guest memory · spawn worker threads"]
         TI["<b>tighten()</b> · optional · after setup"]
         TIL["<b>Linux</b><br/>stack a smaller seccomp filter<br/>+ tighter Landlock ruleset"]
         TIW["<b>Windows</b><br/>nested, further-restricted Job Object"]
@@ -373,22 +472,100 @@ graph TB
     PW ==>|spawn · CreateProcess| AP
 
     style CTRL fill:#e8f4fd,stroke:#2b6cb0
-    style WORKER fill:#fffaf0,stroke:#c05621
-    style SETUP fill:#f7fafc,stroke:#4a5568
+    style CHILD fill:#fffaf0,stroke:#c05621
+    style SETUP fill:#fff5f5,stroke:#c53030,stroke-width:3px
     style TI fill:#fff5f5,stroke:#c53030
 ```
 
-The trust boundary is the **spawn arrow itself**: everything above it —
-including `prepare` — runs with full ambient authority, and the worker
-is untrusted from the first instruction of `main()`, where `apply`
-runs. The stage *weight* inverts by OS: on Linux `prepare` is a thin
-envelope-and-hygiene step and `apply` is the entire sandbox; on Windows
-`prepare` builds the whole LPAC token (there is no post-launch
-`EnterAppContainer`) and `apply` is only the post-launch remainder
-([§8.6](#86-asymmetries-with-linux)). `tighten` is optional and runs
-only after `<worker process setup>` (Mesh attach + resource delivery),
-when the worker can shed the init-only syscalls that had to be in
-`apply`'s union filter.
+The spawn arrow is a **process boundary**, but it is not the Linux sandbox
+boundary. On Linux, the new child briefly remains privileged while the dynamic
+loader and Rust runtime enter `main()` and `apply()` establishes confinement.
+That bootstrap path is trusted computing base (TCB): it must not start threads,
+consume attacker-controlled input, attach to Mesh, or run worker-role code.
+The Linux security transition occurs only when `apply()` completes. On Windows,
+the primary LPAC boundary is active at `CreateProcess`, and `apply()` adds the
+post-launch remainder before worker setup ([§8.6](#86-asymmetries-with-linux)).
+`tighten` is optional and runs only after `<worker process setup>` (Mesh attach
+and resource delivery), when the worker can shed the init-only syscalls that had
+to be in `apply`'s union filter.
+
+The same architecture viewed as a security boundary, rather than as a
+stage sequence, is shown below. The red box begins at a different point on
+each platform: **after `apply()` on Linux**, and **at `CreateProcess` on
+Windows**. The control process and Linux's privileged child bootstrap remain
+outside the box. Only Mesh IPC and explicitly selected resources cross it after
+confinement.
+
+```mermaid
+flowchart TB
+    RESOURCES["Host resources<br/>filesystem · network · devices · credentials"]
+
+    subgraph TCB["TRUSTED COMPUTING BASE — privileged"]
+        SUPERVISOR["Supervisor / resource owner<br/>holds ambient authority<br/>opens resources · spawns child<br/>validates messages from child"]
+        PREPARE["sandbox::prepare()<br/>select identity and inheritable handles<br/>Windows: construct LPAC launch policy"]
+        LINUX_BOOT["Linux child bootstrap — NOT YET SANDBOXED<br/>execve + loader / runtime startup<br/>apply() is first statement of main()<br/>no threads · no Mesh · no untrusted input"]
+
+        SUPERVISOR --> PREPARE
+        PREPARE -->|"Linux: spawn + execve<br/>SANDBOX_GRANT + allowlisted FD/HANDLEs"| LINUX_BOOT
+    end
+
+    subgraph SANDBOX["SANDBOX SECURITY BOUNDARY — enforced by the OS"]
+        direction TB
+
+        ENFORCEMENT["Boundary enforcement<br/><b>Linux:</b> namespaces · pivot_root · UID/capability drop<br/>Landlock · no_new_privs · seccomp<br/><b>Windows:</b> LPAC token · Job Object<br/>integrity level · process mitigations"]
+
+        subgraph TARGET["CONFINED CHILD — worker role code is untrusted; assume compromised"]
+            LINUX_CONFINED["Linux<br/>apply() completed"]
+            WINDOWS_BOOT["Windows child starts inside LPAC<br/>apply() adds residual mitigations<br/>before Mesh or worker initialization"]
+            READY["Declared confinement is complete"]
+            WORKER["Worker role code<br/>attach Mesh · initialize · process guest input<br/>optional tighten() ratchet"]
+            AUTHORITY["Authority visible to child<br/>restricted filesystem / network view<br/>only explicitly supplied FD/HANDLEs"]
+            BLOCKED["Not reachable<br/>ambient host paths or network<br/>control / sibling processes<br/>new processes or additional privileges"]
+
+            LINUX_CONFINED --> READY
+            WINDOWS_BOOT --> READY
+            READY --> WORKER
+            WORKER --> AUTHORITY
+            WORKER -. blocked .-> BLOCKED
+        end
+
+        ENFORCEMENT -. constrains .-> WORKER
+    end
+
+    RESOURCES --> SUPERVISOR
+    LINUX_BOOT ==>|"LINUX SECURITY TRANSITION<br/>apply() succeeds"| LINUX_CONFINED
+    PREPARE ==>|"WINDOWS SECURITY TRANSITION<br/>CreateProcess with LPAC<br/>SANDBOX_GRANT + allowlisted HANDLEs"| WINDOWS_BOOT
+    SUPERVISOR <-->|"AFTER DECLARED CONFINEMENT<br/>Mesh messages · explicitly selected OsResources<br/>all child responses are untrusted"| WORKER
+
+    style TCB fill:#e8f4fd,stroke:#2b6cb0,stroke-width:2px
+    style SANDBOX fill:#fff5f5,stroke:#c53030,stroke-width:4px,stroke-dasharray:8 4
+    style TARGET fill:#fffaf0,stroke:#c05621,stroke-width:2px
+    style LINUX_BOOT fill:#fefcbf,stroke:#b7791f,stroke-width:2px
+    style READY fill:#f0fff4,stroke:#276749,stroke-width:2px
+    style ENFORCEMENT fill:#fed7d7,stroke:#c53030
+    style AUTHORITY fill:#f0fff4,stroke:#276749
+    style BLOCKED fill:#f7fafc,stroke:#4a5568,stroke-dasharray:4 3
+```
+
+This presentation follows the
+[Chromium broker/target model](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/design/sandbox.md),
+which draws privileged and sandboxed processes as separate boxes with IPC as
+the explicit crossing, and
+[Firecracker's nested trust zones and barriers](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md#threat-containment).
+Like [gVisor's security model](https://gvisor.dev/docs/architecture_guide/security/),
+it distinguishes what the confined component can reach from ambient host
+resources. The important difference from Chromium is that the OpenVMM control
+process is **not** a general system-call broker: it supplies only resources
+explicitly selected for the worker.
+
+The linked `Profile` does **not** cross the boundary; it is already part of the
+relevant binary. On Linux, the code path from `execve` through successful
+`apply()` is privileged TCB even though it runs in the child process. The design
+therefore depends on that path remaining small and unreachable by attacker
+input. Once `apply()` succeeds, the same process crosses into the confined,
+untrusted worker state. Windows crosses the primary boundary during
+`CreateProcess`, then completes residual self-restrictions before exposing the
+worker to Mesh or guest input.
 
 ### 5.3 Crate layout
 

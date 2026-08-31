@@ -33,5 +33,5 @@ pub fn minimal() -> Builder {
         .read("/bin")
         .read("/lib")
         .network(Network::None)
-        .deny_syscalls(["kill", "tkill", "tgkill"])
+        .syscalls(Syscalls::Deny(&["kill", "tkill", "tgkill"]))
 }

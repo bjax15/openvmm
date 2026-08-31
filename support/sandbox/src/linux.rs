@@ -40,7 +40,6 @@ use crate::unix::hardening;
 use crate::unix::hardening::RlimitResource;
 use crate::unix::mount_namespace;
 use crate::unix::network_namespace;
-use crate::unix::no_new_privs;
 use crate::unix::seccomp;
 use std::io;
 use std::path::Path;
@@ -93,7 +92,7 @@ pub fn apply(profile: &Profile) -> Result<(), Error> {
 
     // Step 7 — no_new_privs. Required, and a prerequisite for unprivileged
     // seccomp below.
-    no_new_privs::set_no_new_privs().map_err(required("no_new_privs"))?;
+    hardening::set_no_new_privs().map_err(required("no_new_privs"))?;
 
     // Step 8 — seccomp, *opt-in* per worker class (design D13). The deny-all
     // default (`Syscalls::Unfiltered`) installs no filter; an explicit
@@ -140,6 +139,21 @@ fn apply_network(scope: Network) -> Result<(), Error> {
         Network::Loopback => network_namespace::bring_up_loopback(),
     }
     .map_err(required("network_namespace"))
+}
+
+fn apply_limits(limits: &[LimitGrant]) -> Result<(), Error> {
+    for limit in limits {
+        let resource = match limit.kind {
+            Limit::AddressSpace => RlimitResource::AddressSpace,
+            Limit::FileDescriptors => RlimitResource::FileDescriptors,
+            Limit::Processes => RlimitResource::Processes,
+            Limit::CoreDump => RlimitResource::CoreDump,
+            Limit::MemLock => RlimitResource::MemLock,
+        };
+        hardening::set_resource_limit(resource, limit.value)
+            .map_err(required("resource_limits"))?;
+    }
+    Ok(())
 }
 
 /// Real filesystem setup: tmpfs staging root, per-grant bind mounts,

@@ -5,8 +5,6 @@
 
 use crate::unix::SyscallResult;
 use std::io;
-#[cfg(test)]
-use std::path::PathBuf;
 
 /// Enter a new network namespace via `unshare(CLONE_NEWNET)`.
 ///
@@ -74,103 +72,69 @@ pub fn bring_up_loopback() -> io::Result<()> {
     Ok(())
 }
 
-/// Check whether the current process is in a non-initial network namespace by
-/// comparing its network namespace link to that of pid 1.
-///
-/// Falls back to inspecting `/proc/net/dev` when the pid-1 comparison isn't
-/// usable (e.g., we are pid 1 in a pid namespace).
-#[cfg(test)]
-pub fn in_network_namespace() -> io::Result<bool> {
-    let self_ns: PathBuf = fs_err::read_link("/proc/self/ns/net")?;
-
-    // If we are PID 1 (inside a PID namespace), /proc/1/ns/net refers to
-    // ourselves. Use the interface-count fallback directly in that case.
-    // SAFETY: getpid() is an always-safe read-only query.
-    let is_pid_1 = unsafe { libc::getpid() } == 1;
-
-    if !is_pid_1 {
-        if let Ok(init_ns) = fs_err::read_link("/proc/1/ns/net") {
-            return Ok(self_ns != init_ns);
-        }
-    }
-
-    // Fall back to checking if we only have loopback and it's down.
-    let interfaces = fs_err::read_to_string("/proc/net/dev")?;
-    // In a fresh network namespace, only "lo" exists (and possibly no
-    // entries at all).
-    let iface_count = interfaces
-        .lines()
-        .skip(2) // skip header lines
-        .filter(|l| !l.trim().starts_with("lo:"))
-        .count();
-    Ok(iface_count == 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::net::TcpListener;
     use std::process::Command;
     use test_with_tracing::test;
 
     #[test]
-    fn not_in_network_namespace_by_default() {
-        let in_ns = in_network_namespace().expect("failed to check network namespace");
-        assert!(
-            !in_ns,
-            "test runner unexpectedly in a non-init network namespace"
-        );
-    }
-
-    #[test]
-    fn enter_network_namespace_isolates_interfaces() {
-        // Use unshare command to enter both user + network namespace and
-        // list interfaces — should only see "lo".
+    fn network_operations_work_in_namespace() {
+        let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
-            .args(["--user", "--net", "cat", "/proc/net/dev"])
+            .args(["--user", "--map-root-user"])
+            .arg(exe)
+            .args([
+                "--exact",
+                "unix::network_namespace::tests::helper_network_operations",
+                "--ignored",
+                "--nocapture",
+            ])
             .output()
-            .expect("failed to run unshare");
+            .expect("failed to spawn network namespace helper");
 
         assert!(
             output.status.success(),
-            "unshare failed:\nstderr: {}",
+            "network namespace helper failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
-        );
-
-        let dev_output = String::from_utf8_lossy(&output.stdout);
-        let interfaces: Vec<&str> = dev_output
-            .lines()
-            .skip(2) // header lines
-            .map(|l| l.trim().split(':').next().unwrap_or(""))
-            .collect();
-
-        assert_eq!(
-            interfaces,
-            vec!["lo"],
-            "should only have loopback interface, got: {interfaces:?}",
         );
     }
 
     #[test]
-    fn network_namespace_blocks_connections() {
-        // Try to connect to an external address from inside a network
-        // namespace — should fail since there are no routes.
-        let output = Command::new("unshare")
-            .args([
-                "--user",
-                "--net",
-                "bash",
-                "-c",
-                "echo test | nc -w 1 8.8.8.8 53 2>&1; echo exit=$?",
-            ])
-            .output()
-            .expect("failed to run unshare");
+    #[ignore]
+    fn helper_network_operations() {
+        enter_network_namespace().expect("failed to enter network namespace");
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // nc should fail to connect (network unreachable or connection
-        // refused).
-        assert!(
-            stdout.contains("exit=1") || !output.status.success(),
-            "connection should fail inside network namespace:\n{stdout}",
-        );
+        let interfaces = interface_names();
+        assert_eq!(interfaces, ["lo"]);
+
+        bring_up_loopback().expect("failed to bring up loopback");
+        TcpListener::bind(("127.0.0.1", 0)).expect("loopback is not usable after being enabled");
+    }
+
+    fn interface_names() -> Vec<String> {
+        // SAFETY: if_nameindex returns a sentinel-terminated array that remains
+        // valid until passed to if_freenameindex.
+        let interfaces = unsafe { libc::if_nameindex() };
+        assert!(!interfaces.is_null(), "if_nameindex failed");
+        let mut names = Vec::new();
+        let mut interface = interfaces;
+        // SAFETY: The array is terminated by an entry with a zero index and
+        // null name, as required by if_nameindex(3).
+        unsafe {
+            while (*interface).if_index != 0 || !(*interface).if_name.is_null() {
+                names.push(
+                    CStr::from_ptr((*interface).if_name)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                interface = interface.add(1);
+            }
+            libc::if_freenameindex(interfaces);
+        }
+        names
     }
 }

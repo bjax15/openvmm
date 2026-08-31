@@ -22,7 +22,6 @@ use std::io;
 pub mod hardening;
 pub mod mount_namespace;
 pub mod network_namespace;
-pub mod no_new_privs;
 pub mod seccomp;
 pub mod user_namespace;
 

@@ -22,6 +22,40 @@ const SECBIT_NO_SETUID_FIXUP_LOCKED: libc::c_ulong = 1 << 3;
 const SECBIT_NO_CAP_AMBIENT_RAISE: libc::c_ulong = 1 << 6;
 const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: libc::c_ulong = 1 << 7;
 
+/// A Linux resource-limit selector.
+#[derive(Debug, Clone, Copy)]
+pub enum RlimitResource {
+    /// Process virtual address space.
+    AddressSpace,
+    /// Open file descriptors.
+    FileDescriptors,
+    /// Processes and threads owned by the user.
+    Processes,
+    /// Core-dump size.
+    CoreDump,
+    /// Memory locked into RAM.
+    MemLock,
+}
+
+/// Set both the soft and hard value for a process resource limit.
+pub fn set_resource_limit(resource: RlimitResource, value: u64) -> io::Result<()> {
+    let resource = match resource {
+        RlimitResource::AddressSpace => libc::RLIMIT_AS,
+        RlimitResource::FileDescriptors => libc::RLIMIT_NOFILE,
+        RlimitResource::Processes => libc::RLIMIT_NPROC,
+        RlimitResource::CoreDump => libc::RLIMIT_CORE,
+        RlimitResource::MemLock => libc::RLIMIT_MEMLOCK,
+    };
+    let limit = libc::rlimit {
+        rlim_cur: value,
+        rlim_max: value,
+    };
+    // SAFETY: resource is a valid RLIMIT_* selector and limit points to a
+    // fully initialized rlimit value.
+    unsafe { libc::setrlimit(resource, &limit) }.syscall_result()?;
+    Ok(())
+}
+
 /// Clear the "dumpable" flag (`PR_SET_DUMPABLE = 0`).
 ///
 /// A non-dumpable process produces no core dump (so guest memory cannot spill
@@ -71,8 +105,72 @@ pub fn lock_securebits() -> io::Result<()> {
     Ok(())
 }
 
+/// Apply the `PR_SET_NO_NEW_PRIVS` flag to the calling process.
+///
+/// Once set, this is irreversible for the process and all its descendants.
+/// It prevents gaining new privileges through execve (e.g., setuid binaries
+/// are executed but without elevated privileges).
+pub fn set_no_new_privs() -> io::Result<()> {
+    // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) affects only the
+    // calling thread/process and requires no pointer arguments.
+    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }.syscall_result()?;
+    Ok(())
+}
+
+/// Check whether `PR_SET_NO_NEW_PRIVS` is currently set on the calling process.
+#[cfg(test)]
+pub fn get_no_new_privs() -> io::Result<bool> {
+    // SAFETY: prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) is a read-only query.
+    let ret = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) }.syscall_result()?;
+    Ok(ret != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use test_with_tracing::test;
 
+    // no_new_privs is irreversible, so we test it in a subprocess to avoid
+    // contaminating the test runner process.
+
+    #[test]
+    fn not_set_by_default() {
+        let is_set = get_no_new_privs().expect("prctl GET_NO_NEW_PRIVS failed");
+        // The test runner itself shouldn't have no_new_privs set (unless
+        // something external set it). This is a sanity check.
+        assert!(!is_set, "no_new_privs unexpectedly set on test runner");
+    }
+
+    #[test]
+    fn set_in_subprocess() {
+        let exe = std::env::current_exe().expect("failed to get test executable path");
+
+        // Run a helper test in a subprocess so the irreversible flag
+        // doesn't affect other tests.
+        let output = Command::new(&exe)
+            .arg("--exact")
+            .arg("unix::hardening::tests::helper_set_and_verify")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .output()
+            .expect("failed to spawn subprocess");
+
+        assert!(
+            output.status.success(),
+            "subprocess failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// Helper test that actually sets no_new_privs. Runs only when invoked
+    /// explicitly by `set_in_subprocess` (marked `#[ignore]`).
+    #[test]
+    #[ignore]
+    fn helper_set_and_verify() {
+        assert!(!get_no_new_privs().unwrap(), "should not be set initially");
+        set_no_new_privs().expect("failed to set no_new_privs");
+        assert!(get_no_new_privs().unwrap(), "should be set after prctl");
+    }
 }

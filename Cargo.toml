@@ -60,6 +60,8 @@ members = [
   "opentmk",
   # support crates consumed by closed-source only
   "support/debug_output_tracing",
+  # standalone support crates under development
+  "support/sandbox",
 ]
 exclude = [
   "xsync",

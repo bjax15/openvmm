@@ -8,8 +8,6 @@ use crate::unix::SyscallResult;
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 /// Enter a new mount namespace via `unshare(CLONE_NEWNS)`.
 ///
@@ -183,27 +181,6 @@ pub fn umount(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Check whether the current process is in a non-initial mount namespace.
-#[cfg(test)]
-pub fn in_mount_namespace() -> io::Result<bool> {
-    let self_ns: PathBuf = fs_err::read_link("/proc/self/ns/mnt")?;
-
-    // If we are PID 1 (inside a PID namespace), /proc/1/ns/mnt refers to
-    // ourselves.
-    // SAFETY: getpid() is an always-safe read-only query.
-    let is_pid_1 = unsafe { libc::getpid() } == 1;
-
-    if !is_pid_1 {
-        if let Ok(init_ns) = fs_err::read_link("/proc/1/ns/mnt") {
-            return Ok(self_ns != init_ns);
-        }
-    }
-
-    // Can't compare against init — assume we're isolated if we got here
-    // (the caller set up a mount namespace).
-    Ok(true)
-}
-
 /// Convert a `Path` to a `CString` for use with libc, mapping embedded
 /// NUL bytes to an [`io::Error`].
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
@@ -214,90 +191,123 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::process::Command;
     use test_with_tracing::test;
 
     #[test]
-    fn detect_mount_namespace() {
-        // Just verify detection doesn't error; WSL2 may already be in a
-        // non-init mount namespace.
-        let _in_ns = in_mount_namespace().expect("failed to check mount namespace");
-    }
-
-    #[test]
-    fn enter_mount_namespace_isolates_mounts() {
-        // Enter user+mount namespace, mount a tmpfs, verify it's not
-        // visible outside.
+    fn mount_operations_work_in_namespace() {
+        let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(exe)
             .args([
-                "--user",
-                "--mount",
-                "--map-root-user",
-                "bash",
-                "-c",
-                "mount -t tmpfs none /tmp && mount | grep 'on /tmp' && echo ISOLATED=true",
+                "--exact",
+                "unix::mount_namespace::tests::helper_mount_operations",
+                "--ignored",
+                "--nocapture",
             ])
             .output()
-            .expect("failed to run unshare");
+            .expect("failed to spawn mount namespace helper");
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("ISOLATED=true"),
-            "should be able to mount inside mount namespace:\nstdout: {stdout}\nstderr: {}",
+            output.status.success(),
+            "mount namespace helper failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
     }
 
     #[test]
-    fn mount_namespace_does_not_affect_host() {
-        // Mount something inside a namespace, verify it's not on the host.
+    fn mount_namespace_is_isolated_from_parent() {
+        let mountpoint = format!("/tmp/sandbox-mount-test-{}", std::process::id());
+        fs_err::create_dir_all(&mountpoint).expect("failed to create parent mountpoint");
+        let exe = std::env::current_exe().expect("failed to get test executable path");
         let output = Command::new("unshare")
+            .args(["--user", "--map-root-user"])
+            .env("SANDBOX_MOUNT_TEST_PATH", &mountpoint)
+            .arg(exe)
             .args([
-                "--user",
-                "--mount",
-                "--map-root-user",
-                "bash",
-                "-c",
-                "mkdir -p /tmp/sbtest-ns-check && mount -t tmpfs none /tmp/sbtest-ns-check && echo done",
+                "--exact",
+                "unix::mount_namespace::tests::helper_isolated_mount",
+                "--ignored",
+                "--nocapture",
             ])
             .output()
-            .expect("failed to run unshare");
-        assert!(output.status.success());
+            .expect("failed to spawn isolated mount helper");
+        assert!(
+            output.status.success(),
+            "isolated mount helper failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
 
-        // Check host — the mount should not be visible.
-        let host_mounts =
+        let mounts =
             fs_err::read_to_string("/proc/self/mountinfo").expect("failed to read mountinfo");
-        assert!(
-            !host_mounts.contains("sbtest-ns-check"),
-            "mount inside namespace should not be visible on host",
-        );
+        assert!(!mounts.contains(&mountpoint));
+        fs_err::remove_dir(&mountpoint).expect("failed to remove parent mountpoint");
     }
 
     #[test]
-    fn pivot_root_restricts_filesystem() {
-        // Enter user+mount namespace, set up a minimal root, verify old
-        // paths are gone.
-        let script = r#"
-set -e
-mount --make-rprivate /
-mkdir -p /tmp/sbtest-pivot
-mount -t tmpfs none /tmp/sbtest-pivot
-mkdir -p /tmp/sbtest-pivot/old
-cd /tmp/sbtest-pivot
-pivot_root . old
-cd /
-test ! -d /home && echo "PASS: restricted filesystem"
-"#;
-        let output = Command::new("unshare")
-            .args(["--user", "--mount", "--map-root-user", "bash", "-c", script])
-            .output()
-            .expect("failed to run unshare");
+    #[ignore]
+    fn helper_isolated_mount() {
+        let mountpoint = std::env::var_os("SANDBOX_MOUNT_TEST_PATH")
+            .map(PathBuf::from)
+            .expect("missing mount test path");
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("PASS: restricted filesystem"),
-            "pivot_root should restrict filesystem:\nstdout: {stdout}\nstderr: {}",
-            String::from_utf8_lossy(&output.stderr),
+        enter_mount_namespace().expect("failed to enter mount namespace");
+        make_root_private().expect("failed to make root private");
+        mount_tmpfs(&mountpoint).expect("failed to mount tmpfs");
+        fs_err::write(mountpoint.join("marker"), "isolated").expect("failed to write marker");
+    }
+
+    #[test]
+    #[ignore]
+    fn helper_mount_operations() {
+        enter_mount_namespace().expect("failed to enter mount namespace");
+        make_root_private().expect("failed to make root private");
+
+        let base = PathBuf::from(format!("/tmp/sandbox-mount-{}", std::process::id()));
+        fs_err::create_dir_all(&base).expect("failed to create tmpfs mountpoint");
+        mount_tmpfs(&base).expect("failed to mount tmpfs");
+        fs_err::write(base.join("tmpfs-marker"), "tmpfs").expect("failed to write to tmpfs");
+
+        let source = base.join("source");
+        let target = base.join("target");
+        fs_err::create_dir(&source).expect("failed to create bind source");
+        fs_err::write(source.join("marker"), "bind").expect("failed to populate bind source");
+        bind_mount(&source, &target, libc::MS_RDONLY).expect("failed to create read-only bind");
+        assert_eq!(
+            fs_err::read_to_string(target.join("marker")).expect("failed to read bind target"),
+            "bind"
         );
+        assert!(
+            fs_err::write(target.join("new-file"), "denied").is_err(),
+            "read-only bind mount allowed a write"
+        );
+
+        let proc_target = base.join("proc");
+        mount_proc(&proc_target).expect("failed to mount proc");
+        assert!(proc_target.join("self/status").exists());
+        umount(&proc_target).expect("failed to unmount proc");
+        umount(&target).expect("failed to unmount bind target");
+        umount(&base).expect("failed to unmount tmpfs");
+
+        let new_root = PathBuf::from(format!("/tmp/sandbox-root-{}", std::process::id()));
+        fs_err::create_dir_all(&new_root).expect("failed to create new root");
+        mount_tmpfs(&new_root).expect("failed to mount new root");
+        fs_err::write(new_root.join("marker"), "new root").expect("failed to populate new root");
+        let old_root = new_root.join(".old_root");
+        fs_err::create_dir(&old_root).expect("failed to create old-root directory");
+
+        pivot_root(&new_root, &old_root).expect("failed to pivot root");
+        std::env::set_current_dir("/").expect("failed to change to new root");
+        assert_eq!(
+            fs_err::read_to_string("/marker").expect("new root marker is inaccessible"),
+            "new root"
+        );
+        assert!(Path::new("/.old_root/proc/self/status").exists());
+        umount(Path::new("/.old_root")).expect("failed to detach old root");
+        assert!(!Path::new("/.old_root/proc/self/status").exists());
     }
 }
